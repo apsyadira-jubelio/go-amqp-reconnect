@@ -15,19 +15,52 @@ var ReconnectDelay = time.Second * 3
 
 type Connection struct {
 	*amqp.Connection
-	closed int32
-	mutex  *sync.Mutex
+	closed          int32
+	mutex           *sync.Mutex
+	urls            []string // All connection URLs for cluster support
+	currentURLIndex int      // Index of currently connected URL
 }
 
+// DialConfig creates a connection with custom config. For cluster support with multiple URLs, use DialClusterConfig.
 func DialConfig(url string, config amqp.Config) (*Connection, error) {
-	conn, err := amqp.DialConfig(url, config)
-	if err != nil {
+	return dialClusterConfig([]string{url}, config)
+}
+
+// DialClusterConfig creates a connection to a RabbitMQ cluster with multiple URLs and custom config.
+// Connections will be attempted in round-robin fashion for failover.
+func DialClusterConfig(urls []string, config amqp.Config) (*Connection, error) {
+	if len(urls) == 0 {
+		return nil, amqp.ErrClosed
+	}
+	return dialClusterConfig(urls, config)
+}
+
+// dialClusterConfig is the internal implementation for cluster connection with config.
+func dialClusterConfig(urls []string, config amqp.Config) (*Connection, error) {
+	var conn *amqp.Connection
+	var err error
+	var connectedIndex int
+
+	// Try to connect to each URL in round-robin fashion
+	for i := 0; i < len(urls); i++ {
+		conn, err = amqp.DialConfig(urls[i], config)
+		if err == nil {
+			connectedIndex = i
+			debugf("connected to %s", urls[i])
+			break
+		}
+		debugf("failed to connect to %s: %v", urls[i], err)
+	}
+
+	if conn == nil {
 		return nil, err
 	}
 
 	c := &Connection{
-		Connection: conn,
-		mutex:      &sync.Mutex{},
+		Connection:      conn,
+		mutex:           &sync.Mutex{},
+		urls:            urls,
+		currentURLIndex: connectedIndex,
 	}
 
 	go func() {
@@ -42,17 +75,37 @@ func DialConfig(url string, config amqp.Config) (*Connection, error) {
 			debugf("connection closed, reason: %s", reason)
 
 			for {
-				// wait 1s for reconnect
+				// wait for reconnect
 				time.Sleep(ReconnectDelay)
 
-				conn, err := amqp.Dial(url)
-				if err != nil {
-					debugf("reconnect failed, err: %v", err)
+				// Try all URLs in round-robin fashion
+				var newConn *amqp.Connection
+				var reconnectErr error
+				connected := false
+
+				for i := 0; i < len(c.urls); i++ {
+					// Get next URL index in round-robin
+					c.mutex.Lock()
+					c.currentURLIndex = (c.currentURLIndex + 1) % len(c.urls)
+					nextURL := c.urls[c.currentURLIndex]
+					c.mutex.Unlock()
+
+					newConn, reconnectErr = amqp.DialConfig(nextURL, config)
+					if reconnectErr == nil {
+						connected = true
+						debugf("reconnected to %s", nextURL)
+						break
+					}
+					debugf("reconnect failed to %s, err: %v", nextURL, reconnectErr)
+				}
+
+				if !connected {
+					debugf("failed to reconnect to any URL, retrying...")
 					continue
 				}
 
 				c.mutex.Lock()
-				c.Connection = conn
+				c.Connection = newConn
 				c.mutex.Unlock()
 
 				debugf("reconnect success")
@@ -64,50 +117,21 @@ func DialConfig(url string, config amqp.Config) (*Connection, error) {
 	return c, nil
 }
 
+// Dial creates a connection to a single RabbitMQ server. For cluster support, use DialCluster.
 func Dial(url string) (*Connection, error) {
-	conn, err := amqp.Dial(url)
-	if err != nil {
-		return nil, err
+	return dialClusterConfig([]string{url}, amqp.Config{})
+}
+
+// DialCluster creates a connection to a RabbitMQ cluster with multiple URLs.
+// Connections will be attempted in round-robin fashion for failover.
+// This function accepts variadic parameters for convenience:
+//   - DialCluster(url1, url2, url3) for multiple URLs
+//   - DialCluster(url) for a single URL (backward compatible)
+func DialCluster(urls ...string) (*Connection, error) {
+	if len(urls) == 0 {
+		return nil, amqp.ErrClosed
 	}
-
-	c := &Connection{
-		Connection: conn,
-		mutex:      &sync.Mutex{},
-	}
-
-	go func() {
-		for {
-			reason, ok := <-c.Connection.NotifyClose(make(chan *amqp.Error))
-			// exit this goroutine if closed by developer
-			if !ok {
-				debugf("connection closed")
-				break
-			}
-
-			debugf("connection closed, reason: %s", reason)
-
-			// reconnect if not closed by developer
-			for {
-				// wait 1s for reconnect
-				time.Sleep(ReconnectDelay)
-
-				conn, err := amqp.Dial(url)
-				if err != nil {
-					debugf("reconnect failed, err: %v", err)
-					continue
-				}
-
-				c.mutex.Lock()
-				c.Connection = conn
-				c.mutex.Unlock()
-
-				debugf("reconnect success")
-				break
-			}
-		}
-	}()
-
-	return c, nil
+	return dialClusterConfig(urls, amqp.Config{})
 }
 
 func (c *Connection) Channel() (*Channel, error) {
