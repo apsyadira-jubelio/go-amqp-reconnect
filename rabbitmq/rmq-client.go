@@ -22,7 +22,12 @@ const (
 
 // ChannelOptions holds all configuration options for the channel
 type ChannelOptions struct {
-	ConnectionString     string
+	// ConnectionString is the single RabbitMQ connection URL.
+	// Deprecated: Use ConnectionStrings for cluster support. This field is maintained for backward compatibility.
+	ConnectionString string
+	// ConnectionStrings is a list of RabbitMQ connection URLs for cluster support.
+	// If set, this takes precedence over ConnectionString.
+	ConnectionStrings    []string
 	QueueName            string
 	QueueTTL             int  // Pointer to int, because it's optional
 	QueueDurable         bool // Pointer to bool, to handle the optional case
@@ -46,9 +51,23 @@ type RmqClient struct {
 	Conn    *Connection
 }
 
-// NewRmqClient creates a new instance of RmqClient
+// NewRmqClient creates a new instance of RmqClient.
+// Supports both single connection (via ConnectionString) and cluster connections (via ConnectionStrings).
 func NewRmqClient(options *ChannelOptions) *RmqClient {
-	conn, err := Dial(options.ConnectionString)
+	var conn *Connection
+	var err error
+
+	// Determine which connection method to use
+	if len(options.ConnectionStrings) > 0 {
+		// Use cluster connection with multiple URLs
+		conn, err = DialCluster(options.ConnectionStrings...)
+	} else if options.ConnectionString != "" {
+		// Use single connection for backward compatibility
+		conn, err = Dial(options.ConnectionString)
+	} else {
+		log.Fatalf("no connection string provided: set either ConnectionString or ConnectionStrings")
+	}
+
 	if err != nil {
 		log.Fatalf("failed to connect to RabbitMQ: %v", err)
 	}
